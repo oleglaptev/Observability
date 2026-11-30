@@ -283,7 +283,7 @@ Prometheus при этом не создаёт исходные метрики �
 и внешний сервис Telegram. Принципиально новое: система теперь **сама зовёт
 человека** (push-оповещение), а не только отвечает на его запросы к дашбордам.
 
-![img.png](img.png)
+<img width="1679" height="2290" alt="Наблюдаемость 3-Страница-1 drawio" src="https://github.com/user-attachments/assets/18f95020-48f8-4a18-96cc-94f41bfe3061" />
 
 Новые компоненты:
 
@@ -349,7 +349,8 @@ p95 = 1.8 с ≤ 5 с — выполнена; p95 = 7.2 с — не выполн
 он становится `firing` и отправляется в Alertmanager. Если условие сорвалось
 раньше `for` — алерт молча возвращается в `inactive` (защита от шума).
 
-![img_2.png](img_2.png)
+<img width="586" height="436" alt="Наблюдаемость 3-Страница-2 drawio (2)" src="https://github.com/user-attachments/assets/4610b5ac-4092-4ea4-8840-54616a5bcce7" />
+
 
 | Алерт           | Условие                              | for   | severity  |
 |-----------------|--------------------------------------|-------|-----------|
@@ -396,7 +397,7 @@ rule_files:
 отправляет сообщение боту через Bot API и после восстановления шлёт RESOLVED
 (`send_resolved: true`). Полный путь на примере WorkerSlow:
 
-![img_1.png](img_1.png)
+<img width="1148" height="890" alt="Наблюдаемость 3-Страница-3 drawio (1)" src="https://github.com/user-attachments/assets/cb29a584-2b3c-4aa8-b3b7-749bf249de3a" />
 
 Конфигурация (`alertmanager/alertmanager.example.yml`, токен скрыт):
 
@@ -502,19 +503,23 @@ while ($true) {
 ### 5. Скриншоты
 
 5.1. Панель Grafana, baseline: оба SLI зелёные под нагрузкой 1 заказ / 2 с.
-![img_3.png](img_3.png)
+<img width="2211" height="1190" alt="image" src="https://github.com/user-attachments/assets/343c1174-6ebe-4d40-a3dd-1382c3cf30ae" />
+
 
 5.2. Панель во время WorkerSlow: SLI 2 красный, p95 выше линии SLO 5 с.
-![img_5.png](img_5.png)
+<img width="1877" height="977" alt="image" src="https://github.com/user-attachments/assets/197b7bae-2f84-4561-a335-4454022c5e22" />
+
 
 5.3. Prometheus → Alerts: правило в состоянии firing (рядом pending для контраста).
-![img_7.png](img_7.png)
+<img width="2237" height="366" alt="image" src="https://github.com/user-attachments/assets/2ad5860a-c12a-4458-a063-ccaec190d554" />
+
 
 5.4. Alertmanager UI с активным алертом.
-![img_6.png](img_6.png)
+<img width="1523" height="562" alt="image" src="https://github.com/user-attachments/assets/0f7140f4-9e32-49f3-9a0a-89dda0268f54" />
 
 5.5. Telegram: сообщения FIRING и RESOLVED.
-![img_4.png](img_4.png)
+<img width="908" height="1255" alt="image" src="https://github.com/user-attachments/assets/bf4e4096-165b-440a-b33b-de67a2a1f487" />
+
 
 ### 6. Вывод
 

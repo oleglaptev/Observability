@@ -266,6 +266,271 @@ Prometheus при этом не создаёт исходные метрики �
 Плюсы: Детальный контекст, трассировка ошибок.
 **Связка:** Метрики дают сигнал тревоги («очередь растёт»), а логи используются для root-cause анализа конкретного инцидента. Без request_id связать их невозможно.
 
+
+
+
+## Лабораторная работа №3 — Grafana, SLI/SLO и Alertmanager
+
+**Цель:** собрать понятную панель состояния сервиса, определить два показателя
+качества (SLI) с заранее выбранными целями (SLO) и настроить автоматические
+оповещения Prometheus → Alertmanager → Telegram.
+Приложение не менялось: используются метрики из лабораторной 1, логи из лабораторной 2
+и переменная `PROCESSING_DELAY_MS` для сценариев деградации.
+
+### 1. Схема стенда
+
+Добавлены два контейнера (Grafana, Alertmanager), файл правил у Prometheus
+и внешний сервис Telegram. Принципиально новое: система теперь **сама зовёт
+человека** (push-оповещение), а не только отвечает на его запросы к дашбордам.
+
+![img.png](img.png)
+
+Новые компоненты:
+
+| Компонент                                      | Адрес / файл                                      | Назначение                                      |
+|------------------------------------------------|---------------------------------------------------|-------------------------------------------------|
+| Grafana 11.6.0                                 | http://localhost:3000 (admin/admin)               | панель состояния сервиса                        |
+| Alertmanager v0.28.1                           | http://localhost:9093                             | приём алертов, группировка, доставка в Telegram |
+| `prometheus/rules.yml`                         | монтируется в `/etc/prometheus/rules.yml`         | 3 правила оповещений                            |
+| `alertmanager/alertmanager.example.yml`        | рабочая копия `alertmanager.yml` — в `.gitignore` | конфиг receiver без токена (сдаётся)            |
+| `grafana/provisioning/`, `grafana/dashboards/` | —                                                 | datasource и дашборд как код                    |
+
+### 2. Новые возможности стенда
+
+#### 2.1 Grafana: панель и provisioning как код
+
+**Как работает.** При старте контейнера Grafana читает файлы из
+`/etc/grafana/provisioning`: `datasources/prometheus.yml` подключает Prometheus
+(`http://prometheus:9090`, uid `prometheus`), а `dashboards/lab3.yml` загружает
+дашборд из `grafana/dashboards/lab3.json`. Стенд воспроизводится с нуля одной командой `docker compose up -d`.
+
+**Панель** (uid `lab3-shop`): сверху два SLI с подсветкой фона по SLO,
+ниже — метрики для поиска причины деградации.
+
+| Панель           | Что показывает                        | Запрос                                                                                                                  |
+|------------------|---------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
+| SLI 1            | успешность POST /orders, %            | формула из п. 2.2                                                                                                       |
+| SLI 2            | p95 обработки заказа, с               | формула из п. 2.2                                                                                                       |
+| Запросы к API    | RPS                                   | `sum(rate(http_requests_total[1m]))`                                                                                    |
+| Время ответа API | p95 POST /orders                      | `histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{method="POST",route="/orders"}[5m])))` |
+| Очередь RabbitMQ | ready / unacked                       | `rabbitmq_queue_messages_ready`, `rabbitmq_queue_messages_unacked`                                                      |
+| Worker           | p95 обработки + красная линия SLO 5 с | формула SLI 2                                                                                                           |
+| PostgreSQL       | подключения к shopdb                  | `pg_stat_database_numbackends{datname="shopdb"}`                                                                        |
+
+**Использование.** Открыть :3000 → Dashboards → «Lab 3 — Shop». Правки в UI
+разрешены (`allowUiUpdates: true`), но источник правды — JSON в репозитории:
+изменил панель - Share - Export - сохранил в `grafana/dashboards/lab3.json`.
+
+#### 2.2 SLI и SLO
+
+SLI — измеренное значение. SLO — цель, которую команда выбирает **заранее**
+(не «вычисляется» из метрик).
+
+| SLI                             | Формула                                 | PromQL                                                                                                                                                      |  SLO  |
+|---------------------------------|-----------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------|-------|
+| №1: успешность POST /orders     | успешные (2xx) / все × 100%, окно 5 мин | `100 * sum(rate(http_requests_total{method="POST",route="/orders",status=~"2.."}[5m])) / sum(rate(http_requests_total{method="POST",route="/orders"}[5m]))` | ≥ 99% |
+| №2: p95 обработки заказа Worker | 95-й перцентиль гистограммы, окно 5 мин | `histogram_quantile(0.95, sum by (le) (rate(shop_order_processing_duration_seconds_bucket[5m])))`                                                           | ≤ 5 с |
+
+Пример: 99 успешных из 100 запросов → SLI = 99%, цель выполнена.
+p95 = 1.8 с ≤ 5 с — выполнена; p95 = 7.2 с — не выполнена.
+
+Честные примечания по стенду:
+- гистограмма Worker использует дефолтные бакеты prometheus_client,
+  `histogram_quantile` интерполирует внутри бакета: p95 ≈ 2.4 с при фактической
+  задержке 1 с и ≈ 7.4 с при 5 с. На сравнение с SLO 5 с это не влияет;
+- без трафика в окне оба SLI = NaN → панель показывает «No data» (норма);
+  для скриншотов и экспериментов использовался фоновый генератор заказов.
+
+#### 2.3 Правила оповещений в Prometheus
+
+**Как работает.** Prometheus каждые 15 с (`evaluation_interval`) вычисляет
+`expr` каждого правила из `rules.yml`. Если условие истинно, алерт переходит
+в `pending` и должен продержаться истинным весь период `for` — только тогда
+он становится `firing` и отправляется в Alertmanager. Если условие сорвалось
+раньше `for` — алерт молча возвращается в `inactive` (защита от шума).
+
+![img_2.png](img_2.png)
+
+| Алерт           | Условие                              | for   | severity  |
+|-----------------|--------------------------------------|-------|-----------|
+| WorkerSlow      | p95 обработки заказа > 5 с           | 2m    | warning   |
+| RabbitQueueHigh | `rabbitmq_queue_messages_ready > 20` | 2m    | warning   |
+| ApiDown         | `up{job="api"} == 0`                 | 1m    | critical  |
+
+Пример правила (полный файл — `prometheus/rules.yml`); `summary` и `description`
+делают сообщение понятным без открытия графиков:
+
+```yaml
+- alert: WorkerSlow
+  expr: histogram_quantile(0.95, sum by (le) (rate(shop_order_processing_duration_seconds_bucket[5m]))) > 5
+  for: 2m
+  labels:
+    severity: warning
+    service: worker
+  annotations:
+    summary: "Worker медленно обрабатывает заказы"
+    description: >-
+      p95 времени обработки заказа = {{ $value | printf "%.2f" }} с
+      (SLO: не больше 5 с). Держится дольше 2 минут.
+```
+
+Подключение к Prometheus (`prometheus.yml`):
+
+```yaml
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+rule_files:
+  - /etc/prometheus/rules.yml
+```
+
+**Использование:** :9090/rules (правила и health), :9090/alerts
+(inactive/pending/firing и время перехода).
+
+#### 2.4 Alertmanager → Telegram
+
+**Как работает.** Prometheus доставляет активные алерты на
+`POST /api/v2/alerts`. Alertmanager группирует их (`group_by: [alertname]`),
+ждёт `group_wait` (10 с — чтобы собрать «пачку» simultaneous-алертов),
+отправляет сообщение боту через Bot API и после восстановления шлёт RESOLVED
+(`send_resolved: true`). Полный путь на примере WorkerSlow:
+
+![img_1.png](img_1.png)
+
+Конфигурация (`alertmanager/alertmanager.example.yml`, токен скрыт):
+
+```yaml
+route:
+  receiver: telegram
+  group_by: ["alertname"]
+  group_wait: 10s
+  group_interval: 30s
+  repeat_interval: 1h
+
+receivers:
+  - name: telegram
+    telegram_configs:
+      - bot_token: "<BOT_TOKEN>"
+        chat_id: 123456789
+        send_resolved: true
+        parse_mode: HTML
+```
+
+| Параметр        | Значение | Смысл                                                              |
+|-----------------|----------|--------------------------------------------------------------------|
+| group_wait      | 10s      | пауза перед первой отправкой группы                                |
+| group_interval  | 30s      | минимальный интервал между сообщениями по группе (в т.ч. RESOLVED) |
+| repeat_interval | 1h       | повтор, если алерт всё ещё firing                                  |
+| send_resolved   | true     | присылать сообщение о восстановлении                               |
+
+**Получение токена и chat_id:** бот создаётся через @BotFather (`/newbot`);
+обязательно нажать Start в чате с ботом (бот не пишет первым); затем:
+
+```powershell
+$token = "PASTE_BOT_TOKEN"
+Invoke-RestMethod "https://api.telegram.org/bot$token/getMe"
+(Invoke-RestMethod "https://api.telegram.org/bot$token/getUpdates").result |
+  ForEach-Object { $_.message.chat } | Select-Object id, type, username
+```
+
+`chat.id` — это `chat_id` (личный чат положительный, группа — отрицательный).
+Настоящий токен хранится только в `alertmanager/alertmanager.yml` (`.gitignore`),
+в репозитории — example-файл.
+
+### 3. Где что смотреть
+
+| Вопрос                                | Куда идти                                                 |
+|---------------------------------------|-----------------------------------------------------------|
+| Что сейчас с качеством сервиса?       | Grafana :3000, дашборд `lab3-shop`                        |
+| Какие правила есть, healthy ли они?   | Prometheus :9090/rules                                    |
+| Есть ли активные алерты?              | Prometheus :9090/alerts или Alertmanager :9093            |
+| Дошла ли доставка?                    | Alertmanager UI + логи `docker compose logs alertmanager` |
+| Почему деградировал конкретный заказ? | Kibana :5601, поиск по `request_id` (лаба 2)              |
+
+Проверки после запуска (PowerShell):
+
+```powershell
+docker compose exec prometheus promtool check rules /etc/prometheus/rules.yml
+docker compose exec alertmanager amtool check-config /etc/alertmanager/alertmanager.yml
+(Invoke-RestMethod http://localhost:9090/api/v1/rules).data.groups.rules |
+  ForEach-Object { [pscustomobject]@{ alert=$_.name; state=$_.state; health=$_.health } } | Format-Table
+(Invoke-RestMethod http://localhost:9090/api/v1/alertmanagers).data.activeAlertmanagers
+```
+
+Быстрая проверка канала без деградации — тестовый алерт прямо в Alertmanager:
+
+```powershell
+$alert = @(@{ labels = @{ alertname = "TestAlert"; severity = "warning" }
+              annotations = @{ summary = "Тест канала"; description = "Проверка Alertmanager - Telegram" } })
+$body = ConvertTo-Json -InputObject $alert -Depth 5
+if ($body -notmatch '^\s*\[') { $body = "[$body]" }
+Invoke-RestMethod http://localhost:9093/api/v2/alerts -Method Post -ContentType 'application/json' -Body $body
+```
+
+### 4. Эксперименты FIRING → RESOLVED
+
+Фоновая нагрузка (отдельное окно PowerShell):
+
+```powershell
+while ($true) {
+  try { Invoke-RestMethod -Uri http://localhost:8080/orders -Method Post `
+        -ContentType 'application/json' -Body '{"amount": 100, "items_count": 1}' | Out-Null }
+  catch { Write-Host "ERR: $($_.Exception.Message)" }
+  Start-Sleep -Seconds 2
+}
+```
+
+| Сценарий        | Деградация                                                                                                                                                    | Восстановление                                            |
+|-----------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------|
+| WorkerSlow      | `PROCESSING_DELAY_MS=5000`, `docker compose up -d worker`, нагрузка 1 заказ / 6 с (темп ниже пропускной способности Worker, чтобы не вызвать RabbitQueueHigh) | вернуть `1000`, `up -d worker`, нагрузку не останавливать |
+| RabbitQueueHigh | `docker compose stop worker` + burst из 30 заказов                                                                                                            | `docker compose start worker`                             |
+| ApiDown         | `docker compose stop api`                                                                                                                                     | `docker compose start api`                                |
+
+Фактические показатели (evaluation_interval 15 с, group_wait 10 с):
+
+| Алерт           | FIRING ожидалось  | FIRING факт | RESOLVED ожидалось     | RESOLVED факт |
+|-----------------|-------------------|-------------|------------------------|---------------|
+| WorkerSlow      | ~2–3 мин          | 3 мин       | ~5 мин (окно rate[5m]) | 6 мин         |
+| RabbitQueueHigh | ~2 мин 15 с       | 2 мин       | ~30–60 с               | 2 мин         |
+| ApiDown         | ~1 мин 15 с       | 1 мин       | ~15–45 с               | 1 мин         |
+
+Наблюдение: RESOLVED для WorkerSlow приходит не сразу после фикса —
+медленные наблюдения выходят из скользящего окна `rate[5m]` постепенно.
+Это свойство окна, а не ошибка конфигурации.
+
+### 5. Скриншоты
+
+5.1. Панель Grafana, baseline: оба SLI зелёные под нагрузкой 1 заказ / 2 с.
+![img_3.png](img_3.png)
+
+5.2. Панель во время WorkerSlow: SLI 2 красный, p95 выше линии SLO 5 с.
+![img_5.png](img_5.png)
+
+5.3. Prometheus → Alerts: правило в состоянии firing (рядом pending для контраста).
+![img_7.png](img_7.png)
+
+5.4. Alertmanager UI с активным алертом.
+![img_6.png](img_6.png)
+
+5.5. Telegram: сообщения FIRING и RESOLVED.
+![img_4.png](img_4.png)
+
+### 6. Вывод
+
+- SLI/SLO превращают «кажется, всё работает» в измеримое утверждение:
+  доля успешных запросов и p95 сравниваются с заранее выбранными целями.
+- Grafana отвечает на вопрос «что сейчас с сервисом» на одном экране:
+  сверху качество (SLI), ниже — причины (очередь, p95 Worker, подключения к БД).
+- Prometheus rules обнаруживают деградацию автоматически; `for` защищает
+  от дребезга, Alertmanager группирует алерты и доставляет FIRING/RESOLVED
+  дежурному — смотреть на графики круглосуточно не нужно.
+- Связка трёх лабораторных: алерт по метрикам (лабы 1/3) → панель для
+  локализации → Kibana по `request_id` (лаба 2) для разбора конкретного заказа.
+- Ограничения: p95 по дефолтным бакетам завышен интерполяцией (для точности
+  нужны кастомные buckets); окна rate добавляют задержку и срабатыванию,
+  и восстановлению алерта.
+
 ## 📝 Лицензия
 
 Учебный проект. Свободное использование в образовательных целях.

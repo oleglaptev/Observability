@@ -1,0 +1,38 @@
+groups:
+  - name: lab3-alerts
+    rules:
+      - alert: WorkerSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(shop_order_processing_duration_seconds_bucket[5m]))) > 5
+        for: 2m
+        labels:
+          severity: warning
+          service: worker
+        annotations:
+          summary: "Worker медленно обрабатывает заказы"
+          description: >-
+            p95 времени обработки заказа = {{ $value | printf "%.2f" }} с
+            (SLO: не больше 5 с). Держится дольше 2 минут.
+
+      - alert: RabbitQueueHigh
+        expr: rabbitmq_queue_messages_ready > 20
+        for: 2m
+        labels:
+          severity: warning
+          service: rabbitmq
+        annotations:
+          summary: "Очередь RabbitMQ растёт"
+          description: >-
+            В очереди {{ $value | printf "%.0f" }} сообщений, ожидающих обработки
+            (порог 20), уже 2 минуты. Worker не успевает или остановлен.
+
+      - alert: ApiDown
+        expr: up{job="api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: api
+        annotations:
+          summary: "API недоступен для Prometheus"
+          description: >-
+            Prometheus не может опросить API (instance {{ $labels.instance }})
+            больше 1 минуты. Заказы не создаются.

@@ -59,7 +59,7 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/shopdb
       RABBITMQ_HOST: rabbitmq
-      PROCESSING_DELAY_MS: "5000"
+      PROCESSING_DELAY_MS: "1000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -123,14 +123,11 @@ services:
   # ─── Prometheus ───
   prometheus:
     image: prom/prometheus:v2.53.0
-    ports:
-      - "9090:9090"
+    ports: [ "9090:9090" ]
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
-    depends_on:
-      - api
-      - worker
-      - custom_exporter
+      - ./prometheus/rules.yml:/etc/prometheus/rules.yml
+    depends_on: [ api, worker, custom_exporter, alertmanager ]
 
   # ─── VictoriaMetrics ───
   victoria_metrics:
@@ -195,7 +192,32 @@ services:
       logstash:
         condition: service_started
 
+  # ─── Grafana ───
+  grafana:
+    image: grafana/grafana:11.6.0
+    ports: [ "3000:3000" ]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [ prometheus ]
+
+  # ─── Alertmanager ───
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    ports: [ "9093:9093" ]
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+
 volumes:
   pg_data:
   vm_data:
   es_data:
+  grafana_data:
